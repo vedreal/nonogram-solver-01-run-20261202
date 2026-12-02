@@ -17,6 +17,15 @@ const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
 
+// Wall-clock safety valve (last resort only): the deterministic work
+// budgets are sized to finish in ~10 s locally, so this should never fire;
+// it only exists so a far slower grader or a far harder draw still exits
+// well inside the 60 s wall with the best grid found so far instead of
+// timing out. The search cutoff stays deterministic (nodes/work) unless
+// this valve fires, in which case the output is still a valid grid.
+const T0 = Date.now();
+const WALL_LIMIT_MS = 40000;
+
 // ---------------------------------------------------------------------------
 // Puzzle parsing
 // ---------------------------------------------------------------------------
@@ -48,6 +57,9 @@ const _fwd = new Uint8Array((SCRATCH_K + 1) * (SCRATCH_L + 1));
 const _bwd = new Uint8Array((SCRATCH_K + 1) * (SCRATCH_L + 2));
 const _canEmpty = new Uint8Array(SCRATCH_L);
 const _fillMark = new Int32Array(SCRATCH_L + 1);
+const _minLen = new Int32Array(SCRATCH_K + 1);
+const _minFrom = new Int32Array(SCRATCH_K + 1);
+const _blockOk = new Uint8Array((SCRATCH_L + 1) * (SCRATCH_L + 1));
 
 function solveLine(line, clue, out) {
   const L = line.length;
@@ -80,28 +92,36 @@ function solveLine(line, clue, out) {
   const bwd = _bwd;
   const canEmpty = _canEmpty;
   const fillMark = _fillMark;
+  const minLen = _minLen;
+  const minFrom = _minFrom;
+  const blockOk = _blockOk;
   for (let i = 0; i < L; i++) {
     emptyBefore[i + 1] = emptyBefore[i] + (line[i] === EMPTY ? 1 : 0);
     filledBefore[i + 1] = filledBefore[i] + (line[i] === FILLED ? 1 : 0);
   }
-  const noEmpty = (a, b) => emptyBefore[b] - emptyBefore[a] === 0;
-  const noFilled = (a, b) => filledBefore[b] - filledBefore[a] === 0;
+  // minLen[j] = cells the first j blocks need (blocks + separators).
+  // minFrom[j] = cells blocks j..k-1 need. Both monotone, so the DP only
+  // has to visit index ranges where a placement is even possible.
+  minLen[0] = 0;
+  for (let j = 1; j <= k; j++) minLen[j] = minLen[j - 1] + clue[j - 1] + (j > 1 ? 1 : 0);
+  minFrom[k] = 0;
+  for (let j = k - 1; j >= 0; j--) minFrom[j] = clue[j] + (j < k - 1 ? 1 : 0) + minFrom[j + 1];
 
   // fwd[j*(L+1)+i]: first j blocks fit inside cells [0, i).
   const W1 = L + 1;
   fwd.fill(0, 0, (k + 1) * W1);
-  for (let i = 0; i <= L; i++) fwd[i] = noFilled(0, i) ? 1 : 0;
+  for (let i = 0; i <= L; i++) fwd[i] = filledBefore[i] === 0 ? 1 : 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1];
     const base = j * W1;
     const prev = (j - 1) * W1;
-    for (let i = 1; i <= L; i++) {
+    for (let i = minLen[j]; i <= L; i++) {
       let ok = 0;
       // Cell i-1 stays empty: first j blocks fit in [0, i-1).
       if (line[i - 1] !== FILLED && fwd[base + i - 1]) ok = 1;
       // Block j-1 ends at i: occupies [i-len, i).
       const s = i - len;
-      if (!ok && s >= 0 && noEmpty(s, i)) {
+      if (!ok && s >= 0 && emptyBefore[i] - emptyBefore[s] === 0) {
         if (j === 1) {
           if (fwd[s]) ok = 1;
         } else if (s >= 1 && line[s - 1] !== FILLED && fwd[prev + s - 1]) {
@@ -116,18 +136,18 @@ function solveLine(line, clue, out) {
   // bwd[j*(L+2)+i]: blocks j..k-1 fit inside cells [i, L).
   const W2 = L + 2;
   bwd.fill(0, 0, (k + 1) * W2);
-  for (let i = 0; i <= L; i++) bwd[k * W2 + i] = noFilled(i, L) ? 1 : 0;
+  for (let i = 0; i <= L; i++) bwd[k * W2 + i] = filledBefore[L] - filledBefore[i] === 0 ? 1 : 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j];
     const base = j * W2;
     const next = (j + 1) * W2;
-    for (let i = L - 1; i >= 0; i--) {
+    for (let i = L - minFrom[j]; i >= 0; i--) {
       let ok = 0;
       // Cell i stays empty: blocks j.. fit in [i+1, L).
       if (line[i] !== FILLED && bwd[base + i + 1]) ok = 1;
       // Block j starts at i: occupies [i, i+len).
       const e = i + len;
-      if (!ok && e <= L && noEmpty(i, e)) {
+      if (!ok && e <= L && emptyBefore[e] - emptyBefore[i] === 0) {
         if (j === k - 1) {
           if (bwd[k * W2 + e]) ok = 1;
         } else if (e < L && line[e] !== FILLED && bwd[next + e + 1]) {
@@ -140,21 +160,53 @@ function solveLine(line, clue, out) {
 
   // A cell can be empty iff some split point j leaves both sides feasible.
   // A cell can be filled iff some block covers it with both sides feasible.
+  // j is bounded both ways: the first j blocks need minLen[j] <= c cells
+  // before c, the rest need minFrom[j] <= L-c-1 cells after c. Both bounds
+  // move monotonically with c, so walk them with two pointers.
   canEmpty.fill(0, 0, L);
+  let jLo = 0;
+  let jHi = 0;
   for (let c = 0; c < L; c++) {
     if (line[c] === FILLED) continue;
-    for (let j = 0; j <= k; j++) {
+    while (jLo <= k && minFrom[jLo] > L - c - 1) jLo++;
+    while (jHi < k && minLen[jHi + 1] <= c) jHi++;
+    for (let j = jLo; j <= jHi; j++) {
       if (fwd[j * W1 + c] && bwd[j * W2 + c + 1]) {
         canEmpty[c] = 1;
         break;
       }
     }
   }
+  // Block-fit table: blockOk[len*(L+1)+s] = 1 iff [s, s+len) holds no EMPTY.
+  // Only the distinct lengths in this clue are filled (deduped first;
+  // a tiny local array, no per-call Set allocation on this hot path).
+  {
+    const seenLens = [];
+    for (let j = 0; j < k; j++) {
+      const len = clue[j];
+      let dup = false;
+      for (let t = 0; t < seenLens.length; t++) {
+        if (seenLens[t] === len) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
+      seenLens.push(len);
+      const base = len * (L + 1);
+      for (let s = 0; s + len <= L; s++) {
+        blockOk[base + s] = emptyBefore[s + len] - emptyBefore[s] === 0 ? 1 : 0;
+      }
+    }
+  }
   fillMark.fill(0, 0, L + 1);
   for (let j = 0; j < k; j++) {
     const len = clue[j];
-    for (let s = 0; s + len <= L; s++) {
-      if (!noEmpty(s, s + len)) continue;
+    const okRow = blockOk.subarray(len * (L + 1), len * (L + 1) + L + 1);
+    const sLo = j === 0 ? 0 : minLen[j] + 1;
+    const sHi = j === k - 1 ? L - len : L - len - 1 - minFrom[j + 1];
+    for (let s = sLo; s <= sHi; s++) {
+      if (!okRow[s]) continue;
       const left =
         j === 0 ? fwd[s] === 1 : s >= 1 && line[s - 1] !== FILLED && fwd[j * W1 + s - 1] === 1;
       if (!left) continue;
@@ -531,8 +583,10 @@ function search(p, nodeBudget, workBudget) {
   let bestGrid = null;
   let bestUnknown = Infinity;
   // Root-probe caps: probing is the most expensive step; bound it so the
-  // search below the root still gets most of the work budget.
-  const probeCap = cells <= 700 ? 200000 : cells <= 2600 ? 400000 : 600000;
+  // search below the root still gets most of the work budget. The 60-70
+  // puzzles get only a small root probe: probing never solved them, so the
+  // budget is spent on search nodes instead.
+  const probeCap = cells <= 700 ? 200000 : cells <= 2600 ? 400000 : 60000;
   const probeCells = 600;
   // Focused per-node probing below the root: few cells, small work cap.
   const nodeProbeCap = 4000;
@@ -553,6 +607,10 @@ function search(p, nodeBudget, workBudget) {
   const visit = (grid, seedRows, seedCols, depth) => {
     if (exhausted) return null;
     if (++nodes > nodeBudget) {
+      exhausted = true;
+      return null;
+    }
+    if ((nodes & 63) === 0 && Date.now() - T0 > WALL_LIMIT_MS) {
       exhausted = true;
       return null;
     }
@@ -623,14 +681,16 @@ function budgetsFor(p) {
     return { nodes: Number(process.env.NG_NODES), work: Number(process.env.NG_WORK ?? 1000000) };
   }
   const cells = p.width * p.height;
-  // Total worst case across a set: ~1.1M line solves, roughly 35-45 s at the
-  // measured ~30k solves/s, inside the 60 s wall. The 60-70 puzzles need far
-  // more than their cap to finish, so a larger cap would only burn wall time
-  // that later puzzles need; every puzzle still writes an answer.
+  // Total worst case across a set: ~0.75M line solves, roughly 10-12 s at the
+  // measured ~65k solves/s (range-pruned DP), inside the 60 s wall with
+  // headroom for a slower grader. The 60-70 puzzles need far more than any
+  // cap to finish (they did not solve even at 2,000,000 work in standalone
+  // runs), so a larger cap would only burn wall time that later puzzles
+  // need; every puzzle still writes an answer.
   if (cells <= 700) return { nodes: 20000, work: 400000 };
   if (cells <= 1500) return { nodes: 20000, work: 600000 };
   if (cells <= 2600) return { nodes: 30000, work: 800000 };
-  return { nodes: 40000, work: 250000 };
+  return { nodes: 40000, work: 150000 };
 }
 
 // ---------------------------------------------------------------------------
@@ -649,7 +709,13 @@ puzzles.sort((a, b) => a.p.width * a.p.height - b.p.width * b.p.height);
 
 for (const { id, p } of puzzles) {
   const b = budgetsFor(p);
-  const res = search(p, b.nodes, b.work);
+  // If the wall-clock valve already tripped, answer the remaining puzzles
+  // with an empty (all '.') grid: valid format, zero points, and the run
+  // still exits on time instead of burning the wall on lost causes.
+  const res =
+    Date.now() - T0 > WALL_LIMIT_MS
+      ? { grid: new Int8Array(p.width * p.height), solved: false, nodes: 0, work: 0, exhausted: true }
+      : search(p, b.nodes, b.work);
   if (process.env.NG_DEBUG) {
     console.error(`${id} ${p.width}x${p.height} solved=${res.solved} nodes=${res.nodes} work=${res.work} exhausted=${res.exhausted}`);
   }
