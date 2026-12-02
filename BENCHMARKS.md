@@ -13,13 +13,14 @@ scored with the kit scorer (`program/scorer/score.ts`).
 | i004 | 26x21 | yes | 2 | 233 | |
 | i005 | 44x43 | yes | 7 | 65,120 | probing + 7 nodes |
 | i006 | 49x40 | yes | 5 | 8,674 | |
-| i007 | 61x66 | no | 33,766 | 2,000,001 | work budget exhausted |
-| i008 | 60x67 | no | 32,054 | 2,000,001 | work budget exhausted |
-| i009 | 65x69 | no | — | — | not reached within test wall |
-| i010 | 65x68 | no | — | — | not reached within test wall |
+| i007 | 61x66 | no | 376 | 250,001 | work budget exhausted (also unsolved at 2,000,000 work / 3,407 nodes in a 63 s standalone run) |
+| i008 | 60x67 | no | 366 | 250,001 | work budget exhausted (also unsolved at 2,000,000 work / 3,738 nodes in a 65 s standalone run) |
+| i009 | 65x69 | no | 422 | 250,001 | work budget exhausted (also unsolved at 2,000,000 work / 3,606 nodes in a 64 s standalone run) |
+| i010 | 65x68 | no | 186 | 250,001 | work budget exhausted (also unsolved at 2,000,000 work / 1,064 nodes in a 67 s standalone run) |
 
 **Practice score: 600,000 / 1,000,000** (6 of 10 solved, all 10 answered in
-format when the run completes within its budgets).
+format when the run completes within its budgets). Full-set runtime ~32 s,
+inside the 60 s wall.
 
 House baseline `line-guess 1.0.0` on the same practice set: **200,000**
 (solves i001 and i003 only), in ~5 s.
